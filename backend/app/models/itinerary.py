@@ -134,6 +134,8 @@ class ScopeRequest(BaseModel):
     destination: str = Field(..., min_length=2)
     kind: Optional[Literal["city", "state", "country", "area"]] = None
     duration_days: int = Field(3, ge=1, le=14)
+    landing_place: Optional[str] = Field(None, description="Selected landing city/state for distance calculations")
+    travel_range: Optional[Literal["nearby", "farther", "all"]] = Field(None, description="Optional travel range filter")
 
 
 class ScopeResponse(BaseModel):
@@ -142,14 +144,17 @@ class ScopeResponse(BaseModel):
     advice: str
     recommended_areas: int
     modes: List[Dict[str, str]] = Field(default_factory=list)
-    suggestions: List[Dict[str, str]] = Field(default_factory=list)
+    suggestions: List[Dict[str, Any]] = Field(default_factory=list)
     suggestions_title: str = ""
-    neighbours: List[Dict[str, str]] = Field(default_factory=list)
+    neighbours: List[Dict[str, Any]] = Field(default_factory=list)
     neighbours_title: str = ""
     needs_arrival: bool = False
     default_arrival: Optional[str] = Field(None, description="Suggested landing city (capital or main-airport city)")
     default_arrival_note: str = ""
-    arrival_options: List[Dict[str, str]] = Field(default_factory=list, description="Cities the traveller can start from")
+    arrival_options: List[Dict[str, Any]] = Field(default_factory=list, description="Cities the traveller can start from")
+    landing_place: Optional[str] = Field(None, description="Active landing place used to compute distances")
+    travel_range: Literal["nearby", "farther", "all"] = "all"
+    nearby_threshold_km: float = 400.0
     source: Literal["ai", "static", "basic"] = "basic"
 
 

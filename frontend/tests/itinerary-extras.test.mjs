@@ -311,3 +311,198 @@ console.log("plan-your-area start city: all assertions passed");
   assert.equal(siteLinkHtml("www.nohttp.test"), "");
   console.log("website links: all assertions passed");
 }
+
+// ---------------------------------------------------------------- Inter-stay transfer display (pre-gen banner + Accommodation card)
+{
+  const { haversineKm: geoHaversineKm } = await import("../js/utils/geo.js");
+  // Tokyo -> Kyoto ~369 km
+  const tokyoKyotoKm = geoHaversineKm(35.6762, 139.6503, 35.0116, 135.7681);
+  assert.ok(tokyoKyotoKm > 350 && tokyoKyotoKm < 390, `expected ~369 km, got ${tokyoKyotoKm}`);
+  assert.equal(geoHaversineKm(35.6762, 139.6503, 35.6762, 139.6503), 0);
+  assert.equal(geoHaversineKm(null, 139.6503, 35.0116, 135.7681), null);
+
+  const tokyoHotel = { name: "Park Hyatt Tokyo", latitude: 35.6854, longitude: 139.6908 };
+  const kyotoHotel = { name: "The Ritz-Carlton Kyoto", latitude: 35.0116, longitude: 135.7717 };
+  const flightChoice = {
+    mode: "flight",
+    option: {
+      operator: "ANA",
+      number: "NH 85",
+      departure_time: "2099-05-12 09:00",
+      arrival_time: "2099-05-12 10:15",
+      duration_formatted: "1h 15m",
+      price: 9800
+    }
+  };
+  const trainChoice = {
+    mode: "train",
+    option: {
+      operator: "JR Shinkansen Nozomi",
+      number: "215",
+      departure_time: "2099-05-12 08:30",
+      arrival_time: "2099-05-12 10:45",
+      duration_formatted: "2h 15m"
+    }
+  };
+  const meta = { from_area: "Tokyo", to_area: "Kyoto", distance_km: 370 };
+
+  // 1) Pre-generation stay review banner with flight selected: shows flight, NEVER "by cab"
+  const flightBanner = x.buildHotelConnectorHtml(tokyoHotel, kyotoHotel, flightChoice, meta);
+  assert.ok(flightBanner.includes("hotel-connector-flight") && flightBanner.includes("✈️"));
+  assert.ok(flightBanner.includes("ANA") && flightBanner.includes("NH 85") && flightBanner.includes("09:00 → 10:15"));
+  assert.ok(!flightBanner.toLowerCase().includes("by cab"), "flight banner must not mention by cab");
+  assert.ok(!flightBanner.toLowerCase().includes("roughly"), "flight banner must not show cab duration estimate");
+
+  // 2) Pre-generation stay review banner with train selected: shows train, NEVER "by cab"
+  const trainBanner = x.buildHotelConnectorHtml(tokyoHotel, kyotoHotel, trainChoice, meta);
+  assert.ok(trainBanner.includes("hotel-connector-train") && trainBanner.includes("🚆"));
+  assert.ok(trainBanner.includes("Shinkansen Nozomi") && trainBanner.includes("08:30 → 10:45"));
+  assert.ok(!trainBanner.toLowerCase().includes("by cab"), "train banner must not mention by cab");
+
+  // 3) Pre-generation stay review banner with cab / no choice: preserves cab estimate
+  const cabBanner = x.buildHotelConnectorHtml(tokyoHotel, kyotoHotel, { mode: "cab" }, meta);
+  assert.ok(cabBanner.includes("Changing hotel") && cabBanner.includes("by cab") && cabBanner.includes("(estimate)"));
+
+  // 4) Generated itinerary Accommodation card ("Where you will stay") with flight selected
+  const genWithFlight = x.buildStaysSummaryHtml({
+    stay_blocks: [
+      { index: 0, area: "Tokyo", nights: 3, needs_hotel: true, hotel: tokyoHotel },
+      { index: 1, area: "Kyoto", nights: 2, needs_hotel: true, hotel: kyotoHotel }
+    ],
+    transfers: [
+      {
+        from_stay: 0,
+        to_stay: 1,
+        from_area: "Tokyo",
+        to_area: "Kyoto",
+        distance_km: 370,
+        choice: {
+          mode: "flight",
+          operator: "ANA",
+          number: "NH 85",
+          departure_time: "2099-05-12 09:00",
+          arrival_time: "2099-05-12 10:15",
+          duration_formatted: "1h 15m",
+          price: 9800
+        }
+      }
+    ]
+  });
+  assert.ok(genWithFlight.includes("hotel-hop-flight") && genWithFlight.includes("ANA") && genWithFlight.includes("NH 85"));
+  assert.ok(!genWithFlight.toLowerCase().includes("by cab"), "generated Accommodation card with flight must not mention by cab");
+
+  // 5) Generated itinerary Accommodation card with train selected
+  const genWithTrain = x.buildStaysSummaryHtml({
+    stay_blocks: [
+      { index: 0, area: "Tokyo", nights: 3, needs_hotel: true, hotel: tokyoHotel },
+      { index: 1, area: "Kyoto", nights: 2, needs_hotel: true, hotel: kyotoHotel }
+    ],
+    transfers: [
+      {
+        from_stay: 0,
+        to_stay: 1,
+        from_area: "Tokyo",
+        to_area: "Kyoto",
+        choice: { mode: "train", operator: "JR Shinkansen", number: "215", departure_time: "2099-05-12 08:30", arrival_time: "2099-05-12 10:45" }
+      }
+    ]
+  });
+  assert.ok(genWithTrain.includes("hotel-hop-train") && genWithTrain.includes("JR Shinkansen"));
+  assert.ok(!genWithTrain.toLowerCase().includes("by cab"), "generated Accommodation card with train must not mention by cab");
+
+  // 6) Same-city / cab-only fallback in Accommodation card still shows cab estimate
+  const genSameCity = x.buildStaysSummaryHtml({
+    stay_blocks: [
+      { index: 0, area: "Tokyo", nights: 2, needs_hotel: true, hotel: tokyoHotel },
+      { index: 1, area: "Tokyo", nights: 2, needs_hotel: true, hotel: { name: "Aman Tokyo", latitude: 35.6857, longitude: 139.7647 } }
+    ],
+    transfers: []
+  });
+  assert.ok(genSameCity.includes("Changing hotel from Park Hyatt Tokyo") && genSameCity.includes("by cab (estimate)"));
+  console.log("inter-stay transfer display (banner + accommodation card): all assertions passed");
+}
+
+// ---------------------------------------------------------------- Step 1 Travel Range (Nearby vs Farther) & Live Distances
+{
+  const japanScope = {
+    kind: "country",
+    name: "Japan",
+    advice: "Japan is a whole country.",
+    recommended_areas: 3,
+    needs_arrival: true,
+    modes: [],
+    source: "static",
+    default_arrival: "Tokyo",
+    default_arrival_note: "capital",
+    nearby_threshold_km: 400,
+    arrival_options: [
+      { name: "Tokyo", note: "capital", lat: 35.6762, lng: 139.6503 },
+      { name: "Osaka", note: "Food hub", lat: 34.6937, lng: 135.5023 }
+    ],
+    suggestions: [
+      { name: "Hakone", note: "Hot springs", lat: 35.2324, lng: 139.1069 },
+      { name: "Kyoto", note: "Temples", lat: 35.0116, lng: 135.7681 },
+      { name: "Hiroshima", note: "Peace park", lat: 34.3853, lng: 132.4553 },
+      { name: "Sapporo", note: "Hokkaido", lat: 43.0618, lng: 141.3545 }
+    ],
+    suggestions_title: "Places you would like to visit (optional)"
+  };
+
+  // Nearby filter from Tokyo (<= 400 km): Hakone (~70 km) and Kyoto (~369 km) pass; Hiroshima & Sapporo filtered out
+  const nearbyFromTokyo = x.enrichAndFilterScopePlaces(
+    japanScope.suggestions,
+    "Tokyo",
+    japanScope.arrival_options,
+    "nearby",
+    400
+  );
+  assert.deepEqual(nearbyFromTokyo.items.map((i) => i.name), ["Hakone", "Kyoto"]);
+  assert.ok(nearbyFromTokyo.items[0].distance_km < nearbyFromTokyo.items[1].distance_km, "nearby sorted closest first");
+  assert.equal(nearbyFromTokyo.fallbackNote, "");
+
+  // Farther filter from Tokyo (> 400 km): Hiroshima (~675 km) and Sapporo (~831 km)
+  const fartherFromTokyo = x.enrichAndFilterScopePlaces(
+    japanScope.suggestions,
+    "Tokyo",
+    japanScope.arrival_options,
+    "farther",
+    400
+  );
+  assert.deepEqual(fartherFromTokyo.items.map((i) => i.name), ["Hiroshima", "Sapporo"]);
+  assert.ok(fartherFromTokyo.items.every((i) => i.proximity === "farther"));
+
+  // Changing landing place to Osaka recalculates distances live: Kyoto is now ~43 km, Hiroshima ~282 km (both nearby!)
+  const nearbyFromOsaka = x.enrichAndFilterScopePlaces(
+    japanScope.suggestions,
+    "Osaka",
+    japanScope.arrival_options,
+    "nearby",
+    400
+  );
+  assert.ok(nearbyFromOsaka.items.some((i) => i.name === "Kyoto" && i.distance_km < 60));
+  assert.ok(nearbyFromOsaka.items.some((i) => i.name === "Hiroshima" && i.distance_km < 320));
+
+  // Graceful fallback when no places are within threshold
+  const tinyRadius = x.enrichAndFilterScopePlaces(
+    japanScope.suggestions,
+    "Tokyo",
+    japanScope.arrival_options,
+    "nearby",
+    10
+  );
+  assert.equal(tinyRadius.items.length, 4, "falls back to all options sorted by distance");
+  assert.ok(tinyRadius.fallbackNote.includes("No places within ~10 km"));
+
+  // HTML rendering includes range buttons, Landing Place badge, live distances, and selected stops summary
+  const htmlAll = x.buildScopePanelHtml(
+    japanScope,
+    { mode: "", selected: ["Kyoto", "Hiroshima"], neighbourSelected: [], arrival: "Tokyo", travelRange: "all" },
+    { days: 10 }
+  );
+  assert.ok(htmlAll.includes("Landing Place · Start"));
+  assert.ok(htmlAll.includes('data-range="nearby"') && htmlAll.includes('data-range="farther"') && htmlAll.includes('data-range="all"'));
+  assert.ok(htmlAll.includes("Distances are calculated from your chosen Landing Place (Tokyo)"));
+  assert.ok(htmlAll.includes("km from Tokyo") && htmlAll.includes("scope-prox-badge nearby") && htmlAll.includes("scope-prox-badge farther"));
+  assert.ok(htmlAll.includes("scope-selected-summary") && htmlAll.includes('data-remove-stop="Kyoto"'));
+  console.log("step 1 travel range & live distances: all assertions passed");
+}

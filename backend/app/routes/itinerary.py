@@ -123,7 +123,13 @@ def _day_meta(response: ItineraryResponse) -> List[Dict[str, Any]]:
 @router.post("/scope", response_model=ScopeResponse, dependencies=[Depends(require_user)])
 async def plan_scope(req: ScopeRequest):
   """Is the destination a city, state or country, and what should the traveller be asked?"""
-  return await scope_service.scope(req.destination, req.duration_days, req.kind)
+  return await scope_service.scope(
+      req.destination,
+      req.duration_days,
+      req.kind,
+      landing_place=req.landing_place,
+      travel_range=req.travel_range,
+  )
 
 
 @router.get("/quota")

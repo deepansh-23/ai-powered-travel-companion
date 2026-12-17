@@ -129,31 +129,9 @@ def _cgroup_memory() -> Tuple[Optional[int], Optional[int]]:
 
 def app_resources() -> Dict[str, Any]:
     """Memory and disk of the machine the website runs on. Values are None when the system does not expose them."""
-    meminfo = _read("/proc/meminfo")
-    status = _read("/proc/self/status")
-    total = _kv_kb(meminfo, "MemTotal")
-    available = _kv_kb(meminfo, "MemAvailable")
-    rss = _kv_kb(status, "VmRSS")
-    peak = _kv_kb(status, "VmHWM")
-    if rss is None:                                    # not Linux (a laptop): psutil if installed, else nothing
-        try:
-            import psutil  # type: ignore
-            proc = psutil.Process()
-            rss = proc.memory_info().rss
-            vm = psutil.virtual_memory()
-            total, available = vm.total, vm.available
-        except Exception:
-            pass
-    cg_limit, cg_used = _cgroup_memory()
-    if cg_limit and (total is None or cg_limit < total):
-        limit, used = cg_limit, cg_used
-        source = "container limit"
-    else:
-        limit = total
-        used = (total - available) if (total is not None and available is not None) else None
-        source = "server memory"
-    free = (limit - used) if (limit is not None and used is not None) else None
-    pct = round(used / limit * 100, 1) if (limit and used is not None) else None
+    from admin.monitoring import collect_memory_metrics
+
+    mem = collect_memory_metrics()
 
     disk = None
     try:
@@ -166,8 +144,20 @@ def app_resources() -> Dict[str, Any]:
         load = [round(x, 2) for x in os.getloadavg()]
     except Exception:
         pass
-    return {"process_rss": rss, "process_peak": peak, "memory_limit": limit, "memory_used": used, "memory_free": free,
-            "memory_pct": pct, "memory_source": source, "disk": disk, "cpu_count": os.cpu_count(), "load_average": load}
+    return {
+        "process_rss": mem["process_rss"],
+        "process_peak": mem["process_peak"],
+        "memory_limit": mem["memory_limit"],
+        "memory_used": mem["memory_used"],
+        "memory_free": mem["memory_free"],
+        "memory_pct": mem["memory_pct"],
+        "memory_source": mem["memory_source"],
+        "app_memory": mem["app_memory"],
+        "host_memory": mem["host_memory"],
+        "disk": disk,
+        "cpu_count": os.cpu_count(),
+        "load_average": load,
+    }
 
 
 # ---------------------------------------------------------------- PostgreSQL queries
@@ -247,9 +237,11 @@ async def build_report(db: AsyncSession) -> Dict[str, Any]:
     }
 
     # ---- app server memory and disk (always available)
-    if app["memory_pct"] is not None:
-        _pct_alert(alerts, "Website server memory", app["memory_used"], app["memory_limit"], _fmt,
-                   "When this fills up the server can restart. Consider a bigger plan or fewer parallel requests.")
+    from admin.monitoring import evaluate_memory_alert
+
+    mem_alert = evaluate_memory_alert(app)
+    if mem_alert:
+        alerts.append(mem_alert)
     if app["disk"] and app["disk"]["pct"] is not None:
         _pct_alert(alerts, "Website server disk", app["disk"]["used"], app["disk"]["total"], _fmt)
 

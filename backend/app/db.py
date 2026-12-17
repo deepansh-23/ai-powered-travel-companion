@@ -1,8 +1,8 @@
-"""Async PostgreSQL (Aiven) connection.
+"""Async PostgreSQL (Neon / Aiven) connection.
 
-Uses SQLAlchemy 2 + asyncpg and verifies Aiven's certificate with ca.pem.
-If no database is configured the app still starts; only features that need
-accounts return a clear 503 message.
+Uses SQLAlchemy 2 + asyncpg with TLS verification (system CAs for Neon and
+standard cloud Postgres, or ca.pem when connecting to Aiven). If no database is
+configured the app still starts; only features that need accounts return 503.
 """
 
 import contextlib
@@ -10,7 +10,8 @@ import logging
 import ssl
 import time
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Optional, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import HTTPException, status
 from sqlalchemy.engine import URL
@@ -28,23 +29,50 @@ _tables_ready = False
 _last_attempt = 0.0
 _RETRY_AFTER_SECONDS = 5
 
+# libpq query parameters not accepted by asyncpg.connect() as URL kwargs
+_LIBPQ_ONLY_PARAMS = {
+    "sslmode",
+    "channel_binding",
+    "sslrootcert",
+    "sslcert",
+    "sslkey",
+    "sslpassword",
+    "gssencmode",
+    "target_session_attrs",
+}
+
 
 def is_configured() -> bool:
     return bool(settings.DATABASE_URL or (settings.DB_HOST and settings.DB_NAME and settings.DB_USER))
 
 
+def _split_database_url(raw_url: str) -> Tuple[str, Optional[str], dict]:
+    """Normalize DATABASE_URL for asyncpg and return (url, hostname, stripped_libpq_params)."""
+    url = raw_url.strip()
+    if url.startswith("sqlite"):
+        return url, None, {}
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://"):]
+
+    parts = urlsplit(url)
+    kept_params = []
+    libpq_params = {}
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        if k.lower() in _LIBPQ_ONLY_PARAMS:
+            libpq_params[k.lower()] = v
+        else:
+            kept_params.append((k, v))
+
+    clean_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept_params), parts.fragment))
+    return clean_url, (parts.hostname or "").lower() or None, libpq_params
+
 
 def _build_url():
     if settings.DATABASE_URL:
-        url = settings.DATABASE_URL.strip()
-
-        # Ensure SQLAlchemy uses the asyncpg driver.
-        if url.startswith("postgres://"):
-            url = "postgresql+asyncpg://" + url[len("postgres://"):]
-        elif url.startswith("postgresql://"):
-            url = "postgresql+asyncpg://" + url[len("postgresql://"):]
-
-        return url
+        clean_url, _, _ = _split_database_url(settings.DATABASE_URL)
+        return clean_url
 
     # Fallback to individual database settings.
     return URL.create(
@@ -57,24 +85,45 @@ def _build_url():
     )
 
 
-
 def _connect_args() -> dict:
     # SQLite test URLs do not require PostgreSQL SSL.
-    if settings.DATABASE_URL and settings.DATABASE_URL.startswith("sqlite"):
+    if settings.DATABASE_URL and settings.DATABASE_URL.strip().startswith("sqlite"):
         return {}
 
-    ca_file = Path(settings.DB_SSL_CA)
-    if not ca_file.is_absolute():
-        ca_file = settings.PROJECT_ROOT / ca_file
+    host: Optional[str] = None
+    libpq_params: dict = {}
+    if settings.DATABASE_URL:
+        _, host, libpq_params = _split_database_url(settings.DATABASE_URL)
+    elif settings.DB_HOST:
+        host = settings.DB_HOST.strip().lower()
 
-    if not ca_file.is_file():
-        raise FileNotFoundError(
-            f"Aiven CA certificate not found at {ca_file}. "
-            "Download ca.pem from Aiven and place it in the project root "
-            "or configure DB_SSL_CA."
-        )
+    sslmode = (libpq_params.get("sslmode") or "").lower()
+    if sslmode == "disable":
+        return {}
 
-    return {"ssl": ssl.create_default_context(cafile=str(ca_file))}
+    connect_args: dict = {}
+    # Pooled endpoints (e.g. Neon -pooler / PgBouncer) should avoid prepared statement caching collisions.
+    if host and "-pooler" in host:
+        connect_args["statement_cache_size"] = 0
+
+    # Use custom CA file only when configured for Aiven (or explicitly specified without a standard cloud URL)
+    is_aiven = bool(host and "aivencloud.com" in host)
+    use_custom_ca = bool(settings.DB_SSL_CA) and (is_aiven or not settings.DATABASE_URL)
+    if use_custom_ca:
+        ca_file = Path(settings.DB_SSL_CA)
+        if not ca_file.is_absolute():
+            ca_file = settings.PROJECT_ROOT / ca_file
+        if not ca_file.is_file():
+            raise FileNotFoundError(
+                f"PostgreSQL CA certificate not found at {ca_file}. "
+                "Place ca.pem in the project root or configure DB_SSL_CA."
+            )
+        connect_args["ssl"] = ssl.create_default_context(cafile=str(ca_file))
+        return connect_args
+
+    # Standard TLS verification using system root CAs (works out-of-the-box with Neon)
+    connect_args["ssl"] = ssl.create_default_context()
+    return connect_args
 
 
 def get_engine() -> AsyncEngine:

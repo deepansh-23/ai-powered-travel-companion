@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import time
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 import httpx
 from app.services.usage_service import usage_recorder
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 SERPAPI_BASE_URL = "https://serpapi.com/search.json"
 CACHE_TTL_SECONDS = 900.0  # 15 minutes cache to conserve API credits
+MAX_CACHE_ENTRIES = 250    # Cap in-memory flight/hotel JSON payloads to prevent unbounded RAM growth
 
 # Settings that hold SerpApi keys, in order of preference (first = main key, second = backup key).
 KEY_SETTINGS = ("SERPAPI_API_KEY", "SERP_API_KEY2")
@@ -37,7 +39,7 @@ class SerpApiKeyProblem(RuntimeError):
 
 class SerpApiClient:
     def __init__(self):
-        self._cache: Dict[str, Dict[str, Any]] = {}
+        self._cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._resting_until: Dict[str, float] = {}   # key fingerprint -> time before which it is skipped
         self._resting_kind: Dict[str, str] = {}      # key fingerprint -> why it rests (quota / rate / invalid)
         self.switch_count = 0                        # how many times a search had to move to the next key
@@ -95,20 +97,31 @@ class SerpApiClient:
         serialized = json.dumps(filtered, sort_keys=True, default=str)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
+    def _prune_cache(self, now: float) -> None:
+        expired = [k for k, v in self._cache.items() if now - v["timestamp"] >= CACHE_TTL_SECONDS]
+        for k in expired:
+            self._cache.pop(k, None)
+        while len(self._cache) > MAX_CACHE_ENTRIES:
+            self._cache.popitem(last=False)
+
     def get_from_cache(self, cache_key: str) -> Optional[Dict[str, Any]]:
         cached = self._cache.get(cache_key)
         if cached:
             if time.time() - cached["timestamp"] < CACHE_TTL_SECONDS:
+                self._cache.move_to_end(cache_key)
                 return cached["data"]
             else:
-                del self._cache[cache_key]
+                self._cache.pop(cache_key, None)
         return None
 
     def put_into_cache(self, cache_key: str, data: Dict[str, Any]):
+        now = time.time()
         self._cache[cache_key] = {
-            "timestamp": time.time(),
+            "timestamp": now,
             "data": data
         }
+        self._cache.move_to_end(cache_key)
+        self._prune_cache(now)
 
     async def search(self, params: Dict[str, Any], timeout: float = 25.0) -> Dict[str, Any]:
         """Execute a SerpApi search query with caching, comprehensive error mapping and backup-key switching."""

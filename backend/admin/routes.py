@@ -322,12 +322,14 @@ async def get_system_health(
         overall_status = "Healthy"
 
     # Dependency status (boolean configured indicators only — no keys exposed)
+    db_url_hint = (settings.DATABASE_URL or settings.DB_HOST or "").lower()
+    db_label = "Neon PostgreSQL" if "neon.tech" in db_url_hint else ("Aiven PostgreSQL" if "aivencloud.com" in db_url_hint else "PostgreSQL")
     dependencies = {
         "FastAPI Core": {
             "status": "Healthy",
             "info": f"Running v{settings.APP_VERSION}",
         },
-        "Aiven PostgreSQL": {
+        db_label: {
             "status": "Healthy" if db_connected else "Unavailable",
             "info": f"{db_latency_ms}ms query latency" if db_connected else db_status_text,
         },
@@ -345,6 +347,11 @@ async def get_system_health(
         },
     }
 
+    from admin.monitoring import collect_memory_metrics, evaluate_memory_alert
+
+    mem_metrics = collect_memory_metrics()
+    mem_alert = evaluate_memory_alert(mem_metrics)
+
     return SystemHealthResponse(
         status=overall_status,
         timestamp=now,
@@ -360,6 +367,9 @@ async def get_system_health(
         api_error_rate_percent=error_rate,
         api_total_requests=total_reqs,
         dependencies=dependencies,
+        app_memory=mem_metrics["app_memory"],
+        host_memory=mem_metrics["host_memory"],
+        memory_alert=mem_alert,
     )
 
 

@@ -1441,10 +1441,36 @@ body.welcome-open { overflow: hidden; }
 .day-note-hotel_change { border-left-color: #EA580C; background: rgba(234, 88, 12, 0.08); }
 .day-note-departure { border-left-color: #9333EA; }
 
-.hotel-connector { display: flex; gap: 12px; align-items: center; margin: -6px 0 14px; padding: 10px 14px; border-radius: var(--radius-md);
-  background: rgba(234, 88, 12, 0.10); border: 1px dashed #EA580C; font-size: 0.92rem; }
-.hotel-connector > span { font-size: 1.4rem; }
-.hotel-hop { margin-top: 4px; font-size: 0.85rem; color: #C2410C; font-weight: 600; }
+.hotel-connector { display: flex; gap: 12px; align-items: center; margin: -6px 0 14px; padding: 12px 14px; border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface)); border: 1px dashed var(--color-warning); font-size: 0.92rem; color: var(--color-text-primary); }
+.hotel-connector > span { font-size: 1.4rem; flex-shrink: 0; }
+.hotel-connector.hotel-connector-flight,
+.hotel-connector.hotel-connector-train {
+  background: color-mix(in srgb, var(--color-primary) 9%, var(--color-surface));
+  border: 1.5px solid color-mix(in srgb, var(--color-primary) 45%, var(--color-border));
+  border-left: 4px solid var(--color-primary);
+}
+.hotel-connector.hotel-connector-other {
+  background: color-mix(in srgb, var(--color-info) 9%, var(--color-surface));
+  border: 1.5px solid color-mix(in srgb, var(--color-info) 40%, var(--color-border));
+  border-left: 4px solid var(--color-info);
+}
+.hotel-hop { margin-top: 6px; font-size: 0.85rem; color: var(--color-warning); font-weight: 600; }
+.hotel-hop.hotel-hop-flight,
+.hotel-hop.hotel-hop-train {
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 8%, var(--color-surface));
+  border-left: 3px solid var(--color-primary);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+}
+.hotel-hop.hotel-hop-other {
+  color: var(--color-info);
+  background: color-mix(in srgb, var(--color-info) 8%, var(--color-surface));
+  border-left: 3px solid var(--color-info);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+}
 
 .flight-sites { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--color-border-strong); }
 .flight-sites-title { font-weight: 700; margin-bottom: 8px; }
@@ -1484,10 +1510,113 @@ body.welcome-open { overflow: hidden; }
 .hotel-why .hotel-match { background: var(--color-primary); border-color: var(--color-primary); color: #fff; font-weight: 700; }
 
 .scope-arrival-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; }
-.scope-arrival-chip { font: inherit; display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 8px 12px; border-radius: var(--radius-md); cursor: pointer;
+.scope-arrival-chip { font: inherit; display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 12px; border-radius: var(--radius-md); cursor: pointer;
   background: var(--color-surface); color: var(--color-text-primary); border: 1px solid var(--color-border); text-align: left; }
 .scope-arrival-chip small { font-size: 0.72rem; color: var(--color-text-muted); }
-.scope-arrival-chip.active { border-color: var(--color-primary); background: rgba(var(--color-primary-rgb), 0.12); font-weight: 700; }
+.scope-arrival-chip.active { border-color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 12%, var(--color-surface)); font-weight: 700; }
+
+/* Step 1 travel range selector & live distance badges */
+.scope-range-group { display: inline-flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 6px; }
+.scope-range-btn {
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong, var(--color-border));
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.scope-range-btn:hover { border-color: var(--color-primary); color: var(--color-text-primary); }
+.scope-range-btn.active {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: #FFFFFF;
+}
+.scope-start-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--color-primary) 15%, var(--color-surface));
+  color: var(--color-primary);
+  border: 1px solid color-mix(in srgb, var(--color-primary) 40%, var(--color-border));
+  vertical-align: middle;
+}
+.scope-dist-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  font-size: 0.75rem;
+  color: var(--color-text-secondary);
+}
+.scope-prox-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.scope-prox-badge.nearby {
+  background: color-mix(in srgb, var(--color-success) 14%, var(--color-surface));
+  color: var(--color-success);
+  border: 1px solid color-mix(in srgb, var(--color-success) 38%, var(--color-border));
+}
+.scope-prox-badge.farther {
+  background: color-mix(in srgb, var(--color-warning) 14%, var(--color-surface));
+  color: var(--color-warning);
+  border: 1px solid color-mix(in srgb, var(--color-warning) 40%, var(--color-border));
+}
+.scope-fallback-note {
+  margin: 4px 0 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  color: var(--color-text-secondary);
+  background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
+  border-left: 3px solid var(--color-warning);
+}
+.scope-selected-summary {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-soft);
+  border: 1px solid var(--color-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.scope-selected-label { font-size: 0.82rem; font-weight: 700; color: var(--color-text-secondary); }
+.scope-selected-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.scope-selected-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+  background: var(--color-surface);
+  border: 1px solid color-mix(in srgb, var(--color-primary) 40%, var(--color-border));
+  font-size: 0.82rem;
+  color: var(--color-text-primary);
+}
+.scope-selected-pill small { color: var(--color-text-muted); font-size: 0.75rem; }
+.scope-selected-remove {
+  background: none;
+  border: 0;
+  color: var(--color-text-muted);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.scope-selected-remove:hover { color: var(--color-danger); }
 
 /* ---- One day as a route: horizontal flowchart + map ---- */
 .dayflow { list-style: none; margin: 10px 0 6px; padding: 8px 4px 10px; display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: thin; }

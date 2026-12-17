@@ -71,8 +71,25 @@ function dbRender(d) {
         out.push(card('Response time', d.latency_ms === null ? '—' : d.latency_ms + ' ms', 'simple check (under 100 ms is healthy)', d.latency_ms > 500 ? 'red' : ''));
         out.push(card('Database running for', dbDuration(d.server && d.server.uptime_seconds), 'since the last restart'));
     }
-    out.push(card('Website server memory', app.memory_used !== null && app.memory_used !== undefined ? dbB(app.memory_used) : '—',
-        app.memory_limit ? `of ${dbB(app.memory_limit)} · ${dbB(app.memory_free)} free` : 'not reported by this system', app.memory_pct >= 85 ? 'red' : ''));
+    const appMem = app.app_memory || {};
+    const hostMem = app.host_memory || {};
+    const appRssText = appMem.rss_mb !== null && appMem.rss_mb !== undefined
+        ? `${Math.round(appMem.rss_mb)} MB`
+        : (app.process_rss !== null && app.process_rss !== undefined ? dbB(app.process_rss) : '—');
+    const appPctText = appMem.percent_of_host !== null && appMem.percent_of_host !== undefined
+        ? `${appMem.percent_of_host}% of host`
+        : 'Python backend process';
+    const appHigh = (appMem.rss_mb !== null && appMem.rss_mb >= 1024) || (appMem.percent_of_host !== null && appMem.percent_of_host >= 50);
+    out.push(card('Website App RAM', appRssText, appPctText, appHigh ? 'red' : 'green'));
+
+    const hostVal = hostMem.used_gb !== null && hostMem.used_gb !== undefined && hostMem.total_gb !== null && hostMem.total_gb !== undefined
+        ? `${hostMem.used_gb.toFixed(1)} GB / ${hostMem.total_gb.toFixed(1)} GB`
+        : (app.memory_used !== null && app.memory_used !== undefined ? dbB(app.memory_used) : '—');
+    const hostPct = hostMem.percent !== null && hostMem.percent !== undefined ? hostMem.percent : app.memory_pct;
+    const hostSub = hostMem.total_gb !== null && hostMem.total_gb !== undefined
+        ? `${hostPct !== null && hostPct !== undefined ? hostPct + '% · ' : ''}${hostMem.in_container ? 'container memory limit' : 'includes OS & other apps'}`
+        : (app.memory_limit ? `of ${dbB(app.memory_limit)} · ${dbB(app.memory_free)} free` : 'not reported by this system');
+    out.push(card('Host Machine RAM', hostVal, hostSub, hostMem.in_container && hostPct >= 85 ? 'red' : ''));
     document.getElementById('admDbCards').innerHTML = out.join('');
 
     const sec = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
@@ -125,10 +142,17 @@ function dbRender(d) {
 
     // ---- website server (real numbers from the operating system)
     const disk = app.disk;
+    const appMeter = appMem.rss_mb !== null && appMem.rss_mb !== undefined
+        ? `<div class="db-meter"><div class="db-meter-head"><b>Website App RAM: ${Math.round(appMem.rss_mb)} MB</b><span>${appMem.percent_of_host !== null && appMem.percent_of_host !== undefined ? `${appMem.percent_of_host}% of host` : 'Python process RSS'}${appMem.total_with_children_mb ? ` · ${Math.round(appMem.total_with_children_mb)} MB incl. child workers` : ''}</span></div>${dbBar(appMem.percent_of_host || 0, 'Website app memory used')}</div>`
+        : '';
+    const hostMeter = hostMem.total_gb !== null && hostMem.total_gb !== undefined
+        ? `<div class="db-meter"><div class="db-meter-head"><b>Host Machine RAM: ${hostMem.used_gb.toFixed(1)} GB / ${hostMem.total_gb.toFixed(1)} GB (${hostMem.percent}%)</b><span>${hostMem.available_gb !== null && hostMem.available_gb !== undefined ? `${hostMem.available_gb.toFixed(1)} GB available · ` : ''}${hostMem.in_container ? 'container limit' : 'includes OS & other apps'}</span></div>${dbBar(hostMem.percent, 'Host machine memory used')}</div>`
+        : (app.memory_limit ? `<div class="db-meter"><div class="db-meter-head"><b>Host Machine RAM: ${dbB(app.memory_used)} used</b><span>of ${dbB(app.memory_limit)} (${admEscape(app.memory_source)}) · ${dbB(app.memory_free)} available · ${app.memory_pct}%</span></div>${dbBar(app.memory_pct, 'Host machine memory used')}</div>` : '<div class="adm-set-desc">This system does not report its memory.</div>');
     sec('admDbApp', `
-    ${app.memory_limit ? `<div class="db-meter"><div class="db-meter-head"><b>${dbB(app.memory_used)} used</b><span>of ${dbB(app.memory_limit)} (${admEscape(app.memory_source)}) · ${dbB(app.memory_free)} available · ${app.memory_pct}%</span></div>${dbBar(app.memory_pct, 'Server memory used')}</div>` : '<div class="adm-set-desc">This system does not report its memory.</div>'}
+    ${appMeter}
+    ${hostMeter}
     ${disk ? `<div class="db-meter"><div class="db-meter-head"><b>Disk: ${dbB(disk.used)} used</b><span>of ${dbB(disk.total)} · ${dbB(disk.free)} free · ${disk.pct}%</span></div>${dbBar(disk.pct, 'Server disk used')}</div>` : ''}
-    <div class="db-facts"><span>This app's process <b>${dbB(app.process_rss)}</b></span><span>Its peak <b>${dbB(app.process_peak)}</b></span><span>CPU cores <b>${dbN(app.cpu_count)}</b></span>${app.load_average ? `<span>Load (1 / 5 / 15 min) <b>${app.load_average.join(' / ')}</b></span>` : ''}</div>`);
+    <div class="db-facts"><span>Website App RSS <b>${appRssText}</b></span><span>Process peak <b>${dbB(app.process_peak)}</b></span><span>CPU cores <b>${dbN(app.cpu_count)}</b></span>${app.load_average ? `<span>Load (1 / 5 / 15 min) <b>${app.load_average.join(' / ')}</b></span>` : ''}</div>`);
 }
 
 /* ---------------------------------------------------------------- plan sizes and limits */

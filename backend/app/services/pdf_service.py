@@ -271,6 +271,52 @@ class PDFService:
       )
     story.append(Spacer(1, 10))
 
+    # Inter-Stay Transfers (flight/train when selected, never cab estimate for flown/rail legs)
+    transfers = content.get("transfers") or []
+    if transfers:
+      story.append(Paragraph("Inter-Stay Transfers", section_heading))
+      for tr in transfers:
+        frm = _xml_escape(tr.get("from_area") or "Previous stay")
+        to_a = _xml_escape(tr.get("to_area") or "Next stay")
+        choice = tr.get("choice") if isinstance(tr.get("choice"), dict) else None
+        mode = str((choice or {}).get("mode") or "").lower()
+        if choice and mode in ("flight", "train"):
+          label = "Flight" if mode == "flight" else "Train"
+          op = _xml_escape(str(choice.get("operator") or "").replace("Indian Railways (", "").rstrip(")"))
+          num = _xml_escape(str(choice.get("number") or ""))
+          carrier = f"{op} {num}".strip() or label
+          orig = _xml_escape(str(choice.get("origin") or ""))
+          dest_c = _xml_escape(str(choice.get("destination") or ""))
+          route = f" ({orig} → {dest_c})" if orig and dest_c else ""
+          dep_t = _xml_escape(str(choice.get("departure_time") or ""))
+          arr_t = _xml_escape(str(choice.get("arrival_time") or ""))
+          times = f" · {dep_t} → {arr_t}" if dep_t and arr_t else ""
+          dur = _xml_escape(str(choice.get("duration_formatted") or ""))
+          dur_part = f" · {dur}" if dur else ""
+          price_val = choice.get("price")
+          price_part = f" · ₹{int(round(price_val)):,} per person" if isinstance(price_val, (int, float)) else ""
+          dist = tr.get("air_km") or tr.get("distance_km")
+          dist_part = f" · about {dist} km" if dist else ""
+          story.append(Paragraph(
+              f"<b>{frm} → {to_a} ({label}):</b> {carrier}{route}{times}{dur_part}{price_part}{dist_part}",
+              body_style,
+          ))
+        elif choice and mode == "other":
+          dist = tr.get("distance_km")
+          dist_part = f" · about {dist} km" if dist else ""
+          story.append(Paragraph(
+              f"<b>{frm} → {to_a}:</b> Bus, ferry or other (self-arranged){dist_part}",
+              body_style,
+          ))
+        else:
+          dist = tr.get("distance_km", 0)
+          hrs = tr.get("hours", 0)
+          story.append(Paragraph(
+              f"<b>{frm} → {to_a}:</b> about {dist} km, ~{hrs} h by cab (estimate)",
+              body_style,
+          ))
+      story.append(Spacer(1, 10))
+
     # Day-by-Day Itinerary
     days = content.get("days", [])
     if days:

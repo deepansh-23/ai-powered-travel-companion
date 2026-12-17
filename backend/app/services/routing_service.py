@@ -6,6 +6,7 @@
 """
 
 import logging
+from collections import OrderedDict
 from typing import Dict, Any, Optional
 import httpx
 from app.services.usage_service import usage_recorder
@@ -21,8 +22,9 @@ from app.models.route import RouteResponse
 
 logger = logging.getLogger(__name__)
 
-# In-memory LRU-like route cache: cache_key -> RouteResponse
-_route_cache: Dict[str, RouteResponse] = {}
+# In-memory bounded LRU route cache: cache_key -> RouteResponse
+MAX_ROUTE_CACHE_ENTRIES = 200
+_route_cache: "OrderedDict[str, RouteResponse]" = OrderedDict()
 MAX_ALLOWED_DISTANCE_KM = 50.0
 
 
@@ -86,6 +88,7 @@ class RoutingService:
 
         cache_key = self._get_cache_key(origin_lat, origin_lon, dest_lat, dest_lon, mode)
         if cache_key in _route_cache:
+            _route_cache.move_to_end(cache_key)
             return _route_cache[cache_key]
 
         # Mode mapping for OSRM profiles
@@ -127,10 +130,11 @@ class RoutingService:
                             is_approximate=False,
                             summary=summary
                         )
-                        # Cache successful result
-                        if len(_route_cache) > 200:
-                            _route_cache.clear()
+                        # Cache successful result with bounded LRU eviction
                         _route_cache[cache_key] = route_resp
+                        _route_cache.move_to_end(cache_key)
+                        while len(_route_cache) > MAX_ROUTE_CACHE_ENTRIES:
+                            _route_cache.popitem(last=False)
                         return route_resp
 
         except Exception as exc:

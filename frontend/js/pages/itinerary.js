@@ -93,7 +93,7 @@ class ItineraryPlannerController {
     // Where the trip goes: city / state / country questions and the places to stay in
     this.scopeInfo = null;
     this.scopeFor = "";
-    this.scopeState = { mode: "", selected: [], neighbourSelected: [], arrival: "" };
+    this.scopeState = { mode: "", selected: [], neighbourSelected: [], arrival: "", travelRange: "all" };
     this.transportDestination = "";
     this.rooms = null;
     this.prefs = {};
@@ -1022,20 +1022,38 @@ class ItineraryPlannerController {
       return;
     }
     if (!force && dest === this.scopeFor && this.scopeInfo) return;
-    const keep = force && this.scopeInfo ? { mode: this.scopeState.mode, arrival: this.scopeState.arrival } : null;
+    const keep = force && this.scopeInfo
+      ? { mode: this.scopeState.mode, arrival: this.scopeState.arrival, travelRange: this.scopeState.travelRange }
+      : null;
     panel.hidden = false;
     panel.innerHTML = `<div class="scope-card"><div class="scope-advice">Checking how big “${escapeHtml(dest)}” is…</div></div>`;
     try {
-      const info = await api.getItineraryScope({ destination: dest, duration_days: this.tripDays() });
+      const info = await api.getItineraryScope({
+        destination: dest,
+        duration_days: this.tripDays(),
+        landing_place: keep?.arrival || undefined,
+        travel_range: keep?.travelRange || undefined
+      });
       if ((document.getElementById("itineraryDest")?.value || "").trim() !== dest) return; // user typed something else meanwhile
       info.days = this.tripDays();
       info.ai_days = info.days; // the trip length these suggestions were made for
       this.scopeInfo = info;
       this.scopeFor = dest;
       // for a state or a country the start city is filled in with the suggested one (capital or main-airport city)
-      this.scopeState = { mode: (info.modes[0] || {}).value || "", selected: [], neighbourSelected: [], arrival: info.default_arrival || "" };
-      if (keep) { this.scopeState.mode = keep.mode || this.scopeState.mode; this.scopeState.arrival = keep.arrival || this.scopeState.arrival; }
+      this.scopeState = {
+        mode: (info.modes[0] || {}).value || "",
+        selected: [],
+        neighbourSelected: [],
+        arrival: info.default_arrival || "",
+        travelRange: "all"
+      };
+      if (keep) {
+        this.scopeState.mode = keep.mode || this.scopeState.mode;
+        this.scopeState.arrival = keep.arrival || this.scopeState.arrival;
+        this.scopeState.travelRange = keep.travelRange || this.scopeState.travelRange;
+      }
       this.renderScopePanel();
+      this.persistSessionState();
     } catch (_) {
       // The questions are a help, not a requirement: plan the place as typed
       this.scopeInfo = null;
@@ -1049,6 +1067,7 @@ class ItineraryPlannerController {
     if (!panel) return;
     if (!this.scopeInfo) { panel.hidden = true; panel.innerHTML = ""; return; }
     panel.hidden = false;
+    if (!this.scopeState.travelRange) this.scopeState.travelRange = "all";
     const days = this.tripDays();
     const stale = this.scopeInfo.source === "ai" && this.scopeInfo.ai_days && Math.abs(days - this.scopeInfo.ai_days) >= 3;
     panel.innerHTML = buildScopePanelHtml(this.scopeInfo, this.scopeState, { days, refreshDays: stale ? days : null });
@@ -1059,14 +1078,26 @@ class ItineraryPlannerController {
       if (el) el.textContent = scopeCountText(this.scopeInfo, this.areasList().length);
     };
     panel.querySelectorAll('input[name="scopeMode"]').forEach(r => {
-      r.addEventListener("change", () => { this.scopeState.mode = r.value; this.renderScopePanel(); });
+      r.addEventListener("change", () => {
+        this.scopeState.mode = r.value;
+        this.renderScopePanel();
+        this.persistSessionState();
+      });
+    });
+    panel.querySelectorAll(".scope-range-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        this.scopeState.travelRange = btn.dataset.range || "all";
+        this.renderScopePanel();
+        this.persistSessionState();
+      });
     });
     panel.querySelectorAll(".scope-check").forEach(c => {
       c.addEventListener("change", () => {
         const set = new Set(this.scopeState.selected);
         c.checked ? set.add(c.value) : set.delete(c.value);
         this.scopeState.selected = [...set];
-        refreshCount();
+        this.renderScopePanel();
+        this.persistSessionState();
       });
     });
     panel.querySelectorAll(".scope-ncheck").forEach(c => {
@@ -1074,18 +1105,42 @@ class ItineraryPlannerController {
         const set = new Set(this.scopeState.neighbourSelected);
         c.checked ? set.add(c.value) : set.delete(c.value);
         this.scopeState.neighbourSelected = [...set];
-        refreshCount();
+        this.renderScopePanel();
+        this.persistSessionState();
+      });
+    });
+    panel.querySelectorAll("[data-remove-stop]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const name = btn.dataset.removeStop;
+        const kind = btn.dataset.removeKind;
+        if (kind === "neighbour") {
+          this.scopeState.neighbourSelected = (this.scopeState.neighbourSelected || []).filter(v => v !== name);
+        } else {
+          this.scopeState.selected = (this.scopeState.selected || []).filter(v => v !== name);
+        }
+        this.renderScopePanel();
+        this.persistSessionState();
       });
     });
     panel.querySelectorAll(".scope-arrival-chip").forEach(chip => {
-      chip.addEventListener("click", () => { this.scopeState.arrival = chip.dataset.city; this.renderScopePanel(); });
+      chip.addEventListener("click", () => {
+        this.scopeState.arrival = chip.dataset.city;
+        this.renderScopePanel();
+        this.persistSessionState();
+      });
     });
     const arrival = panel.querySelector("#scopeArrival");
     if (arrival) {
       attachPlaceAutocomplete(arrival);
-      const take = () => { this.scopeState.arrival = arrival.value.trim(); refreshCount(); };
-      arrival.addEventListener("input", take);
-      arrival.addEventListener("change", take);
+      arrival.addEventListener("input", () => {
+        this.scopeState.arrival = arrival.value.trim();
+        refreshCount();
+      });
+      arrival.addEventListener("change", () => {
+        this.scopeState.arrival = arrival.value.trim();
+        this.renderScopePanel();
+        this.persistSessionState();
+      });
     }
     refreshCount();
   }
@@ -1148,15 +1203,21 @@ class ItineraryPlannerController {
       : (firstUndecided ? firstUndecided.index : null);
 
     let previousHotel = null; // the hotel of the stay before, so a change of hotel is shown clearly
+    let previousArea = "";
     (sk.stay_blocks || []).forEach(b => {
       const chosenHere = this.stayChoices[b.index];
+      const inbound = this.inboundTransfer(b.index);
+      const travel = this.transferChoices[b.index];
+      const hasInterCity = !!(travel && (travel.mode === "flight" || travel.mode === "train" || travel.mode === "other"));
       const hopInfo = (chosenHere && previousHotel) ? hotelHop(previousHotel, chosenHere) : null;
-      if (b.needs_hotel && chosenHere && previousHotel && chosenHere.name !== previousHotel.name && !(hopInfo && hopInfo.km < 3)) {
+      if (b.needs_hotel && chosenHere && previousHotel && chosenHere.name !== previousHotel.name && (hasInterCity || !(hopInfo && hopInfo.km < 3))) {
         const hop = document.createElement("div");
-        hop.innerHTML = buildHotelConnectorHtml(previousHotel, chosenHere);
+        const meta = inbound || (previousArea && b.area ? { from_area: previousArea, to_area: b.area } : null);
+        hop.innerHTML = buildHotelConnectorHtml(previousHotel, chosenHere, travel || null, meta);
         container.appendChild(hop.firstElementChild);
       }
       if (b.needs_hotel && chosenHere) previousHotel = chosenHere;
+      if (b.area) previousArea = b.area;
       if (!b.needs_hotel) {
         const note = document.createElement("div");
         note.className = "stay-block stay-none";
@@ -1165,8 +1226,6 @@ class ItineraryPlannerController {
         return;
       }
       const decided = this.stayChoices[b.index] !== undefined;
-      const inbound = this.inboundTransfer(b.index);
-      const travel = this.transferChoices[b.index];
       const inboundLine = travel ? buildTransferSummaryLine(travel) : "";
       const wrap = document.createElement("div");
       if (b.index !== openIdx) {
@@ -2430,7 +2489,14 @@ class ItineraryPlannerController {
         if (data.scope && data.scope.info) {
           this.scopeInfo = data.scope.info;
           this.scopeFor = data.scope.for || "";
-          this.scopeState = data.scope.state || this.scopeState;
+          this.scopeState = {
+            mode: "",
+            selected: [],
+            neighbourSelected: [],
+            arrival: "",
+            travelRange: "all",
+            ...(data.scope.state || {})
+          };
           this.renderScopePanel();
         }
         const roomsInput = document.getElementById("itineraryRooms");

@@ -6,6 +6,7 @@ cannot be planned as typed. Results are cached for an hour to save API calls.
 
 import logging
 import time
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -17,7 +18,8 @@ logger = logging.getLogger(__name__)
 
 AUTOCOMPLETE_URL = "https://api.geoapify.com/v1/geocode/autocomplete"
 _CACHE_TTL = 3600.0
-_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+MAX_CACHE_ENTRIES = 500
+_cache: "OrderedDict[str, Tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
 
 _KIND_BY_RESULT_TYPE = {
     "country": "country",
@@ -69,9 +71,13 @@ class PlaceSuggestService:
         if len(q) < 2:
             return [], None
         key = f"{q.lower()}|{limit}"
+        now = time.time()
         hit = _cache.get(key)
-        if hit and time.time() - hit[0] < _CACHE_TTL:
-            return hit[1], None
+        if hit:
+            if now - hit[0] < _CACHE_TTL:
+                _cache.move_to_end(key)
+                return hit[1], None
+            _cache.pop(key, None)
         api_key = (settings.GEOAPIFY_API_KEY or "").strip().strip("'\"")
         if not api_key:
             return [], "Place suggestions need GEOAPIFY_API_KEY."
@@ -84,7 +90,13 @@ class PlaceSuggestService:
             if resp.status_code != 200:
                 return [], "Place suggestions are temporarily unavailable."
             items = parse_autocomplete(resp.json(), limit)
-            _cache[key] = (time.time(), items)
+            now = time.time()
+            _cache[key] = (now, items)
+            _cache.move_to_end(key)
+            for k in [k for k, v in _cache.items() if now - v[0] >= _CACHE_TTL]:
+                _cache.pop(k, None)
+            while len(_cache) > MAX_CACHE_ENTRIES:
+                _cache.popitem(last=False)
             return items, None
         except Exception as exc:
             logger.info(f"Place suggestion lookup failed: {exc}")

@@ -165,6 +165,9 @@ class SystemHealthResponse(BaseModel):
     api_error_rate_percent: float
     api_total_requests: int
     dependencies: Dict[str, Any]
+    app_memory: Optional[Dict[str, Any]] = None
+    host_memory: Optional[Dict[str, Any]] = None
+    memory_alert: Optional[Dict[str, str]] = None
 
 
 # ──────────────────────────── Settings ──────────────────────────────────────

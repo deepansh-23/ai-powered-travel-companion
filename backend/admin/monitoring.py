@@ -9,11 +9,12 @@ Collects real request metrics and sanitized diagnostics events using FastAPI mid
 """
 
 import logging
+import os
 import secrets
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -297,6 +298,237 @@ class ApiMetricsTracker:
 
 # Global instance
 metrics_tracker = ApiMetricsTracker()
+
+
+# ──────────────────── App Process vs. Host Machine Memory ───────────────────
+
+_MB = 1024 * 1024
+_GB = 1024 * _MB
+
+APP_RSS_WARN_MB = 1024.0
+APP_RSS_CRIT_MB = 2048.0
+APP_PCT_WARN = 50.0
+APP_PCT_CRIT = 75.0
+HOST_PCT_WARN = 85.0
+APP_SMALL_MB = 512.0
+
+
+def _read_text(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except Exception:
+        return None
+
+
+def _proc_kv_bytes(blob: Optional[str], key: str) -> Optional[int]:
+    if not blob:
+        return None
+    for line in blob.splitlines():
+        if line.startswith(key + ":"):
+            try:
+                return int(line.split()[1]) * 1024
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def _cgroup_limits() -> Tuple[Optional[int], Optional[int]]:
+    """Return (limit_bytes, working_set_bytes) if running inside a memory-limited container."""
+    limit = used = None
+    v2_max = _read_text("/sys/fs/cgroup/memory.max")
+    if v2_max is not None:
+        v2_max = v2_max.strip()
+        if v2_max.isdigit():
+            limit = int(v2_max)
+        cur = _read_text("/sys/fs/cgroup/memory.current")
+        if cur and cur.strip().isdigit():
+            used = int(cur.strip())
+            stat = _read_text("/sys/fs/cgroup/memory.stat") or ""
+            for line in stat.splitlines():
+                if line.startswith("inactive_file "):
+                    used = max(0, used - int(line.split()[1]))
+                    break
+    else:
+        v1_lim = _read_text("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        if v1_lim and v1_lim.strip().isdigit() and int(v1_lim.strip()) < (1 << 60):
+            limit = int(v1_lim.strip())
+        v1_use = _read_text("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+        if v1_use and v1_use.strip().isdigit():
+            used = int(v1_use.strip())
+    return limit, used
+
+
+def collect_memory_metrics() -> Dict[str, Any]:
+    """Collect separate readings for the Python app process (RSS) and the host machine.
+
+    Uses `vm.total - vm.available` for host used memory so reclaimable OS disk cache/buffers
+    are not falsely counted as consumed memory. Falls back gracefully if psutil is absent.
+    """
+    host_total: Optional[int] = None
+    host_available: Optional[int] = None
+    host_percent: Optional[float] = None
+    app_rss: Optional[int] = None
+    app_peak: Optional[int] = None
+    app_with_children: Optional[int] = None
+
+    # Try psutil first (works accurately on Windows, macOS, and Linux)
+    try:
+        import psutil  # type: ignore
+
+        vm = psutil.virtual_memory()
+        host_total = int(vm.total)
+        host_available = int(vm.available)
+        host_percent = round(float(vm.percent), 1)
+
+        proc = psutil.Process(os.getpid())
+        app_rss = int(proc.memory_info().rss)
+
+        # Include child worker processes if present (e.g., uvicorn reloader / workers)
+        try:
+            children = proc.children(recursive=True)
+            if children:
+                child_rss = 0
+                for child in children:
+                    try:
+                        child_rss += int(child.memory_info().rss)
+                    except Exception:
+                        pass
+                app_with_children = app_rss + child_rss
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    # Linux /proc fallback when psutil is unavailable (or to pick up VmHWM peak)
+    status_blob = _read_text("/proc/self/status")
+    if app_peak is None:
+        app_peak = _proc_kv_bytes(status_blob, "VmHWM")
+    if app_rss is None:
+        app_rss = _proc_kv_bytes(status_blob, "VmRSS")
+    if host_total is None or host_available is None:
+        meminfo = _read_text("/proc/meminfo")
+        if host_total is None:
+            host_total = _proc_kv_bytes(meminfo, "MemTotal")
+        if host_available is None:
+            host_available = _proc_kv_bytes(meminfo, "MemAvailable")
+
+    host_used = max(0, host_total - host_available) if (host_total is not None and host_available is not None) else None
+    if host_percent is None and host_total and host_used is not None:
+        host_percent = round(host_used / host_total * 100.0, 1)
+
+    cg_limit, cg_used = _cgroup_limits()
+    in_container = bool(cg_limit and (host_total is None or cg_limit < host_total))
+    effective_limit = cg_limit if in_container else host_total
+    effective_used = cg_used if in_container else host_used
+    effective_free = max(0, effective_limit - effective_used) if (effective_limit is not None and effective_used is not None) else None
+    effective_pct = round(effective_used / effective_limit * 100.0, 1) if (effective_limit and effective_used is not None) else host_percent
+    source = "container limit" if in_container else "host machine memory"
+
+    app_rss_mb = round(app_rss / _MB, 1) if app_rss is not None else None
+    app_rss_gb = round(app_rss / _GB, 3) if app_rss is not None else None
+    app_pct = round((app_rss / host_total) * 100.0, 1) if (app_rss is not None and host_total) else None
+    app_children_mb = round(app_with_children / _MB, 1) if app_with_children is not None else None
+
+    app_memory = {
+        "rss_bytes": app_rss,
+        "rss_mb": app_rss_mb,
+        "rss_gb": app_rss_gb,
+        "peak_bytes": app_peak,
+        "peak_mb": round(app_peak / _MB, 1) if app_peak is not None else None,
+        "total_with_children_mb": app_children_mb,
+        "percent_of_host": app_pct,
+    }
+    host_memory = {
+        "total_bytes": host_total,
+        "available_bytes": host_available,
+        "used_bytes": host_used,
+        "total_mb": round(host_total / _MB, 1) if host_total is not None else None,
+        "available_mb": round(host_available / _MB, 1) if host_available is not None else None,
+        "used_mb": round(host_used / _MB, 1) if host_used is not None else None,
+        "total_gb": round(host_total / _GB, 2) if host_total is not None else None,
+        "available_gb": round(host_available / _GB, 2) if host_available is not None else None,
+        "used_gb": round(host_used / _GB, 2) if host_used is not None else None,
+        "percent": host_percent,
+        "source": source,
+        "in_container": in_container,
+    }
+    return {
+        "app_memory": app_memory,
+        "host_memory": host_memory,
+        "process_rss": app_rss,
+        "process_peak": app_peak,
+        "memory_limit": effective_limit,
+        "memory_used": effective_used,
+        "memory_free": effective_free,
+        "memory_pct": effective_pct,
+        "memory_source": source,
+    }
+
+
+def evaluate_memory_alert(mem: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Build a context-aware memory alert distinguishing app process RAM from host machine RAM."""
+    app_m = mem.get("app_memory") or {}
+    host_m = mem.get("host_memory") or {}
+    rss_mb = app_m.get("rss_mb")
+    app_pct = app_m.get("percent_of_host")
+    host_used_gb = host_m.get("used_gb")
+    host_total_gb = host_m.get("total_gb")
+    host_pct = host_m.get("percent")
+    in_container = bool(host_m.get("in_container"))
+
+    # Inside a container (e.g. Render / Docker), container memory limit directly governs OOM risk
+    if in_container and mem.get("memory_pct") is not None and mem.get("memory_limit"):
+        pct = float(mem["memory_pct"])
+        used_mb = round((mem.get("memory_used") or 0) / _MB, 1)
+        limit_mb = round((mem.get("memory_limit") or 0) / _MB, 1)
+        if pct >= 95:
+            return {
+                "level": "critical",
+                "title": "Container memory: limit reached",
+                "detail": f"Container is using {used_mb:.0f} MB of {limit_mb:.0f} MB ({pct:.0f}%). The server may restart unless memory is freed or the plan is upgraded.",
+            }
+        if pct >= 80:
+            return {
+                "level": "warning",
+                "title": "Container memory: close to the limit",
+                "detail": f"Container is using {used_mb:.0f} MB of {limit_mb:.0f} MB ({pct:.0f}%). Website app process is using ~{rss_mb:.0f} MB." if rss_mb is not None else f"Container is using {used_mb:.0f} MB of {limit_mb:.0f} MB ({pct:.0f}%).",
+            }
+        return None
+
+    # 1. Check whether the Python website app process itself is heavy
+    if rss_mb is not None and (rss_mb >= APP_RSS_CRIT_MB or (app_pct is not None and app_pct >= APP_PCT_CRIT)):
+        return {
+            "level": "critical",
+            "title": "Website app memory: high usage",
+            "detail": f"Website app process is using {rss_mb:.0f} MB ({app_pct:.1f}% of host RAM). Investigate cached data or restart the worker.",
+        }
+    if rss_mb is not None and (rss_mb >= APP_RSS_WARN_MB or (app_pct is not None and app_pct >= APP_PCT_WARN)):
+        return {
+            "level": "warning",
+            "title": "Website app memory: elevated usage",
+            "detail": f"Website app process is using {rss_mb:.0f} MB ({app_pct:.1f}% of host RAM).",
+        }
+
+    # 2. Host machine memory is high, but the website app itself is light
+    if host_pct is not None and host_pct >= HOST_PCT_WARN and host_used_gb is not None and host_total_gb is not None:
+        if rss_mb is not None and rss_mb < APP_SMALL_MB:
+            return {
+                "level": "info",
+                "title": "Host machine memory is high (other apps)",
+                "detail": (
+                    f"Host machine memory is high ({host_used_gb:.1f} GB / {host_total_gb:.1f} GB used, {host_pct:.0f}%), "
+                    f"mostly from other apps on this machine. Website app is only using ~{rss_mb:.0f} MB."
+                ),
+            }
+        app_note = f" Website app process is using ~{rss_mb:.0f} MB." if rss_mb is not None else ""
+        return {
+            "level": "warning",
+            "title": "Host machine memory is high",
+            "detail": f"Host machine memory is at {host_used_gb:.1f} GB / {host_total_gb:.1f} GB ({host_pct:.0f}%).{app_note}",
+        }
+
+    return None
 
 
 class ApiMetricsMiddleware(BaseHTTPMiddleware):

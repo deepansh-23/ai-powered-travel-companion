@@ -998,7 +998,7 @@ async function admLoadHealth() {
 
         <div class="adm-health-card">
           <div class="adm-health-card-head">
-            <span class="adm-health-card-title">Aiven PostgreSQL</span>
+            <span class="adm-health-card-title">${admEscape(Object.keys(data.dependencies || {}).find(k => k.includes('PostgreSQL')) || 'PostgreSQL Database')}</span>
             <span style="font-size:16px;">🗄️</span>
           </div>
           <div class="adm-health-stat-line">
@@ -1045,6 +1045,42 @@ async function admLoadHealth() {
             <span class="adm-health-stat-value">Production Ready</span>
           </div>
         </div>
+
+        ${(() => {
+          const am = data.app_memory || {};
+          const hm = data.host_memory || {};
+          const appText = am.rss_mb != null
+            ? `${Math.round(am.rss_mb)} MB${am.percent_of_host != null ? ` (${am.percent_of_host}% of host)` : ''}`
+            : 'N/A';
+          const hostText = hm.used_gb != null && hm.total_gb != null
+            ? `${hm.used_gb.toFixed(1)} GB / ${hm.total_gb.toFixed(1)} GB (${hm.percent != null ? hm.percent + '%' : '—'})`
+            : 'N/A';
+          const availText = hm.available_gb != null ? `${hm.available_gb.toFixed(1)} GB available` : '—';
+          const appHigh = (am.rss_mb != null && am.rss_mb >= 1024) || (am.percent_of_host != null && am.percent_of_host >= 50);
+          const alertHtml = data.memory_alert
+            ? `<div class="adm-health-mem-note adm-health-mem-${admEscape(data.memory_alert.level || 'info')}">${admEscape(data.memory_alert.detail)}</div>`
+            : '';
+          return `
+        <div class="adm-health-card">
+          <div class="adm-health-card-head">
+            <span class="adm-health-card-title">Memory (App vs. Host)</span>
+            <span style="font-size:16px;">🧠</span>
+          </div>
+          <div class="adm-health-stat-line">
+            <span class="adm-health-stat-label">Website App RAM</span>
+            <span class="adm-health-stat-value" style="color:${appHigh ? 'var(--adm-red)' : 'var(--adm-green)'};">${admEscape(appText)}</span>
+          </div>
+          <div class="adm-health-stat-line">
+            <span class="adm-health-stat-label">Host Machine RAM</span>
+            <span class="adm-health-stat-value">${admEscape(hostText)}</span>
+          </div>
+          <div class="adm-health-stat-line">
+            <span class="adm-health-stat-label">Host Available</span>
+            <span class="adm-health-stat-value">${admEscape(availText)}${hm.in_container ? '' : ' (OS & other apps)'}</span>
+          </div>
+          ${alertHtml}
+        </div>`;
+        })()}
       `;
     }
 

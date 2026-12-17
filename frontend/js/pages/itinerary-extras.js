@@ -9,6 +9,9 @@
  */
 
 import { escapeHtml } from "../utils/formatters.js";
+import { haversineKm as geoHaversineKm } from "../utils/geo.js";
+
+export const NEARBY_THRESHOLD_KM = 400;
 
 export const TRAIN_CLASSES = [
   { code: "SL", label: "Sleeper (SL)" },
@@ -303,13 +306,130 @@ export function buildDidYouMeanHtml(groups) {
 }
 
 // ---------------------------------------------------------------- Phase 2: plan scope (city / state / country)
-const chipList = (items, checkedSet, cls, fit = 0, days = 0) => (items || []).map((it, i) => `
+function _hasCoords(obj) {
+  return obj && obj.lat !== null && obj.lat !== undefined && obj.lng !== null && obj.lng !== undefined
+    && Number.isFinite(Number(obj.lat)) && Number.isFinite(Number(obj.lng));
+}
+
+/**
+ * Enrich candidate places with live Haversine distance from `landingName` and apply
+ * the Step 1 travel-range filter ("nearby" | "farther" | "all").
+ */
+export function enrichAndFilterScopePlaces(
+  items,
+  landingName,
+  allCandidates = [],
+  travelRange = "all",
+  thresholdKm = NEARBY_THRESHOLD_KM,
+  opts = {}
+) {
+  const list = Array.isArray(items) ? items : [];
+  const landingKey = String(landingName || "").trim().toLowerCase();
+  const backendLandingKey = String(opts.backendLanding || "").trim().toLowerCase();
+  const threshold = Number(thresholdKm) > 0 ? Number(thresholdKm) : NEARBY_THRESHOLD_KM;
+  const range = ["nearby", "farther", "all"].includes(String(travelRange || "").toLowerCase())
+    ? String(travelRange).toLowerCase()
+    : "all";
+
+  // Locate landing place coordinates across all known scope items
+  const pool = [...(allCandidates || []), ...list];
+  const landingEntry = landingKey
+    ? pool.find((p) => String(p?.name || "").trim().toLowerCase() === landingKey && _hasCoords(p))
+    : null;
+
+  const enriched = list.map((it) => {
+    const copy = { ...it };
+    const nameKey = String(copy.name || "").trim().toLowerCase();
+    if (landingKey && nameKey === landingKey) {
+      copy.distance_km = 0;
+      copy.proximity = "start";
+      return copy;
+    }
+    if (landingEntry && _hasCoords(copy)) {
+      const km = geoHaversineKm(landingEntry.lat, landingEntry.lng, copy.lat, copy.lng);
+      copy.distance_km = km;
+      copy.proximity = km !== null ? (km <= threshold ? "nearby" : "farther") : null;
+      return copy;
+    }
+    // Reuse backend-computed distance only when the active landing place matches backend's landing place
+    if (
+      landingKey && backendLandingKey && landingKey === backendLandingKey &&
+      copy.distance_km !== null && copy.distance_km !== undefined && Number.isFinite(Number(copy.distance_km))
+    ) {
+      const km = Math.round(Number(copy.distance_km) * 10) / 10;
+      copy.distance_km = km;
+      copy.proximity = copy.proximity || (km <= threshold ? "nearby" : "farther");
+      return copy;
+    }
+    copy.distance_km = null;
+    copy.proximity = null;
+    return copy;
+  });
+
+  const byDistAsc = (a, b) => {
+    const da = a.distance_km === null || a.distance_km === undefined ? Infinity : a.distance_km;
+    const db = b.distance_km === null || b.distance_km === undefined ? Infinity : b.distance_km;
+    return da - db;
+  };
+  const byDistDesc = (a, b) => {
+    const da = a.distance_km === null || a.distance_km === undefined ? -1 : a.distance_km;
+    const db = b.distance_km === null || b.distance_km === undefined ? -1 : b.distance_km;
+    return db - da;
+  };
+
+  let filtered = enriched;
+  let fallbackNote = "";
+
+  if (range === "nearby") {
+    const strict = enriched.filter((it) => it.proximity === "start" || it.proximity === "nearby");
+    const nonStartMatches = strict.filter((it) => it.proximity === "nearby");
+    if (nonStartMatches.length > 0) {
+      filtered = [...strict].sort(byDistAsc);
+    } else if (enriched.length > 0) {
+      filtered = [...enriched].sort(byDistAsc);
+      fallbackNote = `No places within ~${Math.round(threshold)} km of ${landingName || "your landing place"} — showing closest options instead.`;
+    }
+  } else if (range === "farther") {
+    const strict = enriched.filter((it) => it.proximity === "farther");
+    if (strict.length > 0) {
+      filtered = [...strict].sort(byDistAsc);
+    } else if (enriched.length > 0) {
+      filtered = [...enriched].sort(byDistDesc);
+      fallbackNote = `No places beyond ~${Math.round(threshold)} km of ${landingName || "your landing place"} — showing all available options instead.`;
+    }
+  }
+
+  return {
+    items: filtered,
+    allEnriched: enriched,
+    fallbackNote,
+    landingName: landingName || "",
+    thresholdKm: threshold,
+    travelRange: range
+  };
+}
+
+const formatPlaceDistanceBadge = (it, landingName = "") => {
+  if (it.proximity === "start") {
+    return `<span class="scope-start-badge">Landing Place · Start</span>`;
+  }
+  if (it.distance_km === null || it.distance_km === undefined || !Number.isFinite(Number(it.distance_km))) {
+    return "";
+  }
+  const kmText = `~${Math.round(Number(it.distance_km)).toLocaleString("en-IN")} km${landingName ? ` from ${escapeHtml(landingName)}` : ""}`;
+  const proxBadge = it.proximity === "nearby"
+    ? ` <span class="scope-prox-badge nearby">Nearby</span>`
+    : (it.proximity === "farther" ? ` <span class="scope-prox-badge farther">Farther</span>` : "");
+  return `<span class="scope-dist-meta">${kmText}${proxBadge}</span>`;
+};
+
+const chipList = (items, checkedSet, cls, fit = 0, days = 0, landingName = "") => (items || []).map((it, i) => `
   <label class="scope-chip" title="${escapeHtml(it.note || "")}">
     <input type="checkbox" class="${cls}" value="${escapeHtml(it.name)}"${checkedSet.has(it.name) ? " checked" : ""}>
-    <span><b>${escapeHtml(it.name)}</b>${it.note ? `<small>${escapeHtml(it.note)}</small>` : ""}${(fit > 0 && i < fit && items.length > fit) ? `<small class="scope-fit">★ fits your ${days} days</small>` : ""}</span>
+    <span><b>${escapeHtml(it.name)}</b>${it.note ? `<small>${escapeHtml(it.note)}</small>` : ""}${formatPlaceDistanceBadge(it, landingName)}${(fit > 0 && i < fit && items.length > fit) ? `<small class="scope-fit">★ fits your ${days} days</small>` : ""}</span>
   </label>`).join("");
 
-/** The "Plan your area" questions. state = { mode, selected: [], neighbourSelected: [], arrival } */
+/** The "Plan your area" questions. state = { mode, selected: [], neighbourSelected: [], arrival, travelRange } */
 export function buildScopePanelHtml(scope, state, extra = {}) {
   if (!scope) return "";
   const days = extra.days || 0;
@@ -324,10 +444,40 @@ export function buildScopePanelHtml(scope, state, extra = {}) {
     <label class="scope-mode"><input type="radio" name="scopeMode" value="${escapeHtml(m.value)}"${state.mode === m.value ? " checked" : ""}> ${escapeHtml(m.label)}</label>`).join("");
   const showSuggestions = scope.kind === "country" || scope.kind === "state" || state.mode === "nearby";
   const showNeighbours = scope.kind === "state" && state.mode === "neighbours";
-  const current = (state.arrival || "").trim().toLowerCase();
-  const arrivalChips = (scope.arrival_options || []).map((o, i) => `
-    <button type="button" class="scope-arrival-chip${o.name.toLowerCase() === current ? " active" : ""}" data-city="${escapeHtml(o.name)}">
-      ${i === 0 && scope.default_arrival ? "★ " : ""}${escapeHtml(o.name)}${o.note ? `<small>${escapeHtml(o.note)}</small>` : ""}</button>`).join("");
+  const landingName = (state.arrival || scope.default_arrival || scope.name || "").trim();
+  const current = landingName.toLowerCase();
+  const travelRange = state.travelRange || "all";
+  const thresholdKm = Number(scope.nearby_threshold_km) || NEARBY_THRESHOLD_KM;
+  const allCandidates = [
+    ...(scope.arrival_options || []),
+    ...(scope.suggestions || []),
+    ...(scope.neighbours || [])
+  ];
+
+  const suggResult = enrichAndFilterScopePlaces(
+    scope.suggestions || [],
+    landingName,
+    allCandidates,
+    travelRange,
+    thresholdKm,
+    { backendLanding: scope.landing_place }
+  );
+  const neighResult = enrichAndFilterScopePlaces(
+    scope.neighbours || [],
+    landingName,
+    allCandidates,
+    travelRange,
+    thresholdKm,
+    { backendLanding: scope.landing_place }
+  );
+
+  const arrivalChips = (scope.arrival_options || []).map((o, i) => {
+    const isStart = o.name.toLowerCase() === current;
+    return `
+    <button type="button" class="scope-arrival-chip${isStart ? " active" : ""}" data-city="${escapeHtml(o.name)}">
+      <span>${i === 0 && scope.default_arrival ? "★ " : ""}${escapeHtml(o.name)}${isStart ? ` <span class="scope-start-badge">Landing Place · Start</span>` : ""}</span>${o.note ? `<small>${escapeHtml(o.note)}</small>` : ""}</button>`;
+  }).join("");
+
   const arrival = isBig ? `
     <div class="scope-block">
       <label class="form-label" for="scopeArrival">Where will you land / start? <span class="scope-req">required</span></label>
@@ -335,23 +485,61 @@ export function buildScopePanelHtml(scope, state, extra = {}) {
       <input type="text" id="scopeArrival" class="form-input" value="${escapeHtml(state.arrival || "")}" placeholder="Or type another city with an airport or station">
       <div class="scope-hint">${scope.default_arrival ? `We suggest ${escapeHtml(scope.default_arrival)}${scope.default_arrival_note ? ` (${escapeHtml(scope.default_arrival_note)})` : ""}. Pick another start if you prefer. ` : ""}Flights and trains are searched to this city, and your trip starts here.</div>
     </div>` : "";
-  const sugg = showSuggestions && (scope.suggestions || []).length ? `
+
+  const hasRangeCandidates =
+    (showSuggestions && (scope.suggestions || []).length > 0) ||
+    (showNeighbours && (scope.neighbours || []).length > 0);
+  const rangeBlock = hasRangeCandidates ? `
+    <div class="scope-block scope-range-block">
+      <div class="form-label">Travel range from ${escapeHtml(landingName || "your landing place")}</div>
+      <div class="scope-range-group" role="group" aria-label="Travel range preference">
+        <button type="button" class="scope-range-btn${travelRange === "nearby" ? " active" : ""}" data-range="nearby">Nearby (≤ ${Math.round(thresholdKm)} km)</button>
+        <button type="button" class="scope-range-btn${travelRange === "farther" ? " active" : ""}" data-range="farther">Farther (&gt; ${Math.round(thresholdKm)} km)</button>
+        <button type="button" class="scope-range-btn${travelRange === "all" ? " active" : ""}" data-range="all">All / Flexible</button>
+      </div>
+      <div class="scope-hint">Distances are calculated from your chosen Landing Place${landingName ? ` (${escapeHtml(landingName)})` : ""}.</div>
+    </div>` : "";
+
+  const sugg = showSuggestions && suggResult.items.length ? `
     <div class="scope-block">
       <div class="form-label">${escapeHtml(scope.suggestions_title)}</div>
-      <div class="scope-chips">${chipList(scope.suggestions, selected, "scope-check", fit, days)}</div>
+      ${suggResult.fallbackNote ? `<div class="scope-fallback-note">${escapeHtml(suggResult.fallbackNote)}</div>` : ""}
+      <div class="scope-chips">${chipList(suggResult.items, selected, "scope-check", fit, days, landingName)}</div>
       ${scope.source === "static" ? `<div class="scope-hint">Popular places from our built-in list. You can also type any city as your start above.</div>` : ""}
     </div>` : "";
-  const neigh = showNeighbours && (scope.neighbours || []).length ? `
+  const neigh = showNeighbours && neighResult.items.length ? `
     <div class="scope-block">
       <div class="form-label">${escapeHtml(scope.neighbours_title)}</div>
-      <div class="scope-chips">${chipList(scope.neighbours, nSelected, "scope-ncheck")}</div>
+      ${neighResult.fallbackNote ? `<div class="scope-fallback-note">${escapeHtml(neighResult.fallbackNote)}</div>` : ""}
+      <div class="scope-chips">${chipList(neighResult.items, nSelected, "scope-ncheck", 0, 0, landingName)}</div>
     </div>` : "";
+
+  // Selected stops summary with live distance from landing place + quick remove
+  const enrichedByName = new Map(
+    [...suggResult.allEnriched, ...neighResult.allEnriched].map((it) => [String(it.name || "").toLowerCase(), it])
+  );
+  const selectedPills = [
+    ...[...selected].map((name) => ({ name, kind: "selected" })),
+    ...[...nSelected].map((name) => ({ name, kind: "neighbour" }))
+  ].map(({ name, kind }) => {
+    const info = enrichedByName.get(String(name).toLowerCase());
+    const dist = info && info.proximity === "start"
+      ? " · Start"
+      : (info && Number.isFinite(Number(info.distance_km)) ? ` · ~${Math.round(Number(info.distance_km)).toLocaleString("en-IN")} km` : "");
+    return `<span class="scope-selected-pill"><span>${escapeHtml(name)}<small>${escapeHtml(dist)}</small></span><button type="button" class="scope-selected-remove" data-remove-stop="${escapeHtml(name)}" data-remove-kind="${kind}" aria-label="Remove ${escapeHtml(name)}">×</button></span>`;
+  }).join("");
+  const selectedSummary = selectedPills ? `
+    <div class="scope-selected-summary">
+      <span class="scope-selected-label">Selected stops${landingName ? ` (from ${escapeHtml(landingName)})` : ""}:</span>
+      <div class="scope-selected-pills">${selectedPills}</div>
+    </div>` : "";
+
   return `
     <div class="scope-card">
       <div class="scope-title">🧭 Plan your area: ${escapeHtml(scope.name)} <span class="badge badge-secondary">${escapeHtml(scope.kind)}</span></div>
       <p class="scope-advice">${escapeHtml(scope.advice)}</p>
       ${modes ? `<div class="scope-modes">${modes}</div>` : ""}
-      ${arrival}${sugg}${neigh}
+      ${arrival}${rangeBlock}${sugg}${neigh}${selectedSummary}
       ${refresh}
       <div class="scope-count" id="scopeCount"></div>
     </div>`;
@@ -421,17 +609,29 @@ export function buildTransfersHtml(transfers, choices = {}) {
 export function buildStaysSummaryHtml(data) {
   const blocks = (data.stay_blocks || []).filter((b) => b.needs_hotel);
   if (!blocks.length) return "";
+  const transferByStay = new Map((data.transfers || []).map((t) => [t.to_stay, t]));
   let rowsPrevHotel = null;
+  let rowsPrevArea = "";
   const rows = blocks.map((b) => {
     const h = b.hotel;
     const price = h && h.nightly_price ? ` · ₹${Math.round(h.nightly_price).toLocaleString("en-IN")} / night` : "";
     const link = h && h.booking_url ? ` <a href="${escapeHtml(h.booking_url)}" target="_blank" rel="noopener noreferrer">Book ↗</a>` : "";
     const prev = rowsPrevHotel;
+    const prevArea = rowsPrevArea;
+    const tr = transferByStay.get(b.index) || null;
+    const choice = tr && tr.choice ? tr.choice : null;
+    const hasInterCityMode = !!(choice && (choice.mode === "flight" || choice.mode === "train" || choice.mode === "other"));
     const hop = h && prev ? hotelHop(prev, h) : null;
-    const hopLine = h && prev && !(hop && hop.km < 3)
-      ? `<div class="hotel-hop">🔁 Changing hotel from ${escapeHtml(prev.name)}: ${hop ? `about ${hop.km} km, roughly ${hop.minutes} min by cab (estimate)` : "distance not available"}</div>`
-      : "";
+    let hopLine = "";
+    if (h && prev && (hasInterCityMode || !(hop && hop.km < 3))) {
+      hopLine = formatInterStayTransfer(prev, h, choice, tr, {
+        variant: "inline",
+        fromArea: (tr && tr.from_area) || prevArea,
+        toArea: (tr && tr.to_area) || b.area || ""
+      });
+    }
     if (h) rowsPrevHotel = h;
+    if (b.area) rowsPrevArea = b.area;
     return `<li><b>${escapeHtml(b.area)}</b> · ${b.nights} night(s)${b.check_in ? ` · ${escapeHtml(b.check_in)} → ${escapeHtml(b.check_out)}` : ""}<br>
       ${h ? `🏨 ${escapeHtml(h.name)}${price}${link}` : `<span class="stay-est">No hotel chosen for this stay</span>`}${hopLine}</li>`;
   }).join("");
@@ -491,12 +691,72 @@ export function hotelHop(a, b) {
   return { km: Math.round(km * 10) / 10, minutes: Math.max(10, Math.round((km / 28) * 60 + 8)) };
 }
 
-/** Clear "you are changing hotel" strip between two chosen hotels. */
-export function buildHotelConnectorHtml(from, to) {
+/**
+ * Shared inter-stay transfer formatter used by BOTH:
+ *   - Pre-generation stay review banner (variant: "banner")
+ *   - Generated itinerary Accommodation card ("Where you will stay", variant: "inline")
+ * When a flight, train, or other inter-city mode is selected, renders that transport cleanly
+ * with ZERO mention of "by cab". Falls back to the cab hotel-change estimate otherwise.
+ */
+export function formatInterStayTransfer(from, to, transferChoice = null, transferMeta = null, opts = {}) {
+  const variant = opts.variant || "banner";
+  const mode = transferChoice && transferChoice.mode ? String(transferChoice.mode).toLowerCase() : "";
+  const fromArea = opts.fromArea || (transferMeta && transferMeta.from_area) || (from && from.area) || "";
+  const toArea = opts.toArea || (transferMeta && transferMeta.to_area) || (to && to.area) || "";
+
+  if (mode === "flight" || mode === "train") {
+    const isTrain = mode === "train";
+    const icon = isTrain ? "🚆" : "✈️";
+    const label = isTrain ? "Train" : "Flight";
+    const o = transferChoice.option || transferChoice;
+    const opName = String(o.operator || "").replace("Indian Railways (", "").replace(/\)$/, "").trim();
+    const carrier = [opName, o.number || ""].filter(Boolean).join(" ").trim() || label;
+    const route = o.origin && o.destination ? `${o.origin} → ${o.destination}` : "";
+    const when = clock(o.departure_time) ? `${clock(o.departure_time)} → ${clock(o.arrival_time)}` : "";
+    const dur = o.duration_formatted ? `${o.duration_formatted}${isTrain ? "" : " in the air"}` : "";
+    const price = o.price ? `${rupees(o.price)} per person` : (isTrain ? "fare not provided" : "");
+    const km = transferMeta && (transferMeta.air_km || transferMeta.distance_km)
+      ? `about ${transferMeta.air_km || transferMeta.distance_km} km${transferMeta.air_km && !isTrain ? " by air" : ""}`
+      : "";
+    const details = [carrier, route, when, dur, price, km].filter(Boolean).map(escapeHtml).join(" · ");
+
+    if (variant === "inline") {
+      const originLabel = fromArea
+        ? `${escapeHtml(fromArea)} (${escapeHtml(from.name)})`
+        : escapeHtml(from.name);
+      const verb = isTrain ? "Train from" : "Flying from";
+      return `<div class="hotel-hop hotel-hop-${mode}">${icon} <b>${verb} ${originLabel}:</b> ${details}</div>`;
+    }
+
+    const fromTitle = fromArea ? `${escapeHtml(from.name)} (${escapeHtml(fromArea)})` : escapeHtml(from.name);
+    const toTitle = toArea ? `${escapeHtml(to.name)} (${escapeHtml(toArea)})` : escapeHtml(to.name);
+    return `<div class="hotel-connector hotel-connector-${mode}" role="note"><span aria-hidden="true">${icon}</span>
+      <div><b>Inter-city transfer (${label}):</b> ${fromTitle} → ${toTitle}<br>${details}</div></div>`;
+  }
+
+  if (mode === "other") {
+    const kmText = transferMeta && transferMeta.distance_km ? ` · about ${escapeHtml(transferMeta.distance_km)} km` : "";
+    if (variant === "inline") {
+      const originLabel = fromArea ? `${escapeHtml(fromArea)} (${escapeHtml(from.name)})` : escapeHtml(from.name);
+      return `<div class="hotel-hop hotel-hop-other">🚌 <b>Inter-city transfer from ${originLabel}:</b> Bus, ferry or other (self-arranged)${kmText}</div>`;
+    }
+    return `<div class="hotel-connector hotel-connector-other" role="note"><span aria-hidden="true">🚌</span>
+      <div><b>Inter-city transfer:</b> ${escapeHtml(from.name)} → ${escapeHtml(to.name)}<br>Bus, ferry or other (you arrange it)${kmText}</div></div>`;
+  }
+
+  // Fallback: cab-only or same-city hotel change
   const hop = hotelHop(from, to);
+  if (variant === "inline") {
+    return `<div class="hotel-hop">🔁 Changing hotel from ${escapeHtml(from.name)}: ${hop ? `about ${hop.km} km, roughly ${hop.minutes} min by cab (estimate)` : "distance not available"}</div>`;
+  }
   const dist = hop ? `about <b>${hop.km} km</b> apart · roughly ${hop.minutes} min by cab <span class="stay-est">(estimate)</span>` : `<span class="stay-est">distance not available</span>`;
   return `<div class="hotel-connector" role="note"><span aria-hidden="true">🔁</span>
     <div><b>Changing hotel:</b> ${escapeHtml(from.name)} → ${escapeHtml(to.name)}<br>${dist}</div></div>`;
+}
+
+/** Clear transfer strip between two chosen hotels (flight/train when selected, cab estimate otherwise). */
+export function buildHotelConnectorHtml(from, to, transferChoice = null, transferMeta = null) {
+  return formatInterStayTransfer(from, to, transferChoice, transferMeta, { variant: "banner" });
 }
 
 const NOTE_ICONS = { arrival: "🛬", hotel_change: "🔁", departure: "🧳" };

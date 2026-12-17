@@ -8,6 +8,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.models.transport import TransportOption
@@ -167,7 +168,8 @@ def resolve_city_to_airports(city_name: str) -> Tuple[List[str], Optional[str]]:
 
 # ---------------------------------------------------------------- live airport lookup
 _AIRPORT_LOOKUP_TTL = 24 * 3600.0
-_airport_cache: Dict[str, Tuple[float, List[str], List[str]]] = {}
+MAX_AIRPORT_CACHE_ENTRIES = 500
+_airport_cache: "OrderedDict[str, Tuple[float, List[str], List[str]]]" = OrderedDict()
 MAX_AIRPORTS_PER_CITY = 3
 
 
@@ -210,13 +212,23 @@ def pick_airports_from_autocomplete(data: Dict[str, Any], query: str) -> Tuple[L
 async def _lookup_codes_live(query: str) -> Tuple[List[str], List[str]]:
   """One cached Google Flights autocomplete lookup. Only real answers are cached, never failures."""
   key = query.strip().lower()
+  now = time.time()
   cached = _airport_cache.get(key)
-  if cached and time.time() - cached[0] < _AIRPORT_LOOKUP_TTL:
-    return cached[1], cached[2]
+  if cached:
+    if now - cached[0] < _AIRPORT_LOOKUP_TTL:
+      _airport_cache.move_to_end(key)
+      return cached[1], cached[2]
+    _airport_cache.pop(key, None)
   data = await serpapi_client.search({"engine": "google_flights_autocomplete", "q": query.strip(), "hl": "en"})
   codes, alternatives = pick_airports_from_autocomplete(data, query)
   if data.get("suggestions"):
-    _airport_cache[key] = (time.time(), codes, alternatives)
+    now = time.time()
+    _airport_cache[key] = (now, codes, alternatives)
+    _airport_cache.move_to_end(key)
+    for k in [k for k, v in _airport_cache.items() if now - v[0] >= _AIRPORT_LOOKUP_TTL]:
+      _airport_cache.pop(k, None)
+    while len(_airport_cache) > MAX_AIRPORT_CACHE_ENTRIES:
+      _airport_cache.popitem(last=False)
   if not codes:
     logger.info("Airport lookup for %r found no exact city; suggestions: %s", query,
                 [s.get("name") for s in (data.get("suggestions") or []) if isinstance(s, dict)][:6])

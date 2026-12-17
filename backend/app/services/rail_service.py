@@ -6,6 +6,7 @@ Never invents train facts or booking URLs.
 import hashlib
 import logging
 import time
+from collections import OrderedDict
 from typing import Optional, List, Dict, Any, Tuple
 import httpx
 from app.services.usage_service import usage_recorder
@@ -133,13 +134,14 @@ class RailRadarClient:
 
 
 _STATION_CACHE_TTL = 3600.0       # station names rarely change
+MAX_STATION_CACHE_ENTRIES = 500
 _PRS_CACHE_TTL = 24 * 3600.0      # one big directory call per day keeps API usage tiny
 
 
 class RailService:
     def __init__(self):
         self.client = RailRadarClient()
-        self._station_cache: Dict[str, Tuple[float, List[Dict[str, str]]]] = {}
+        self._station_cache: "OrderedDict[str, Tuple[float, List[Dict[str, str]]]]" = OrderedDict()
         self._prs_cache: Optional[Tuple[float, Dict[str, Dict[str, Any]]]] = None
 
     # ------------------------------------------------------------------ stations
@@ -171,14 +173,24 @@ class RailService:
         if len(q) < 2:
             return [], "Type at least 2 letters of the city or station name."
         key = f"{q.lower()}|{limit}"
+        now = time.time()
         cached = self._station_cache.get(key)
-        if cached and time.time() - cached[0] < _STATION_CACHE_TTL:
-            return cached[1], None
+        if cached:
+            if now - cached[0] < _STATION_CACHE_TTL:
+                self._station_cache.move_to_end(key)
+                return cached[1], None
+            self._station_cache.pop(key, None)
         try:
             data = await self.client.search_stations(q, limit)
             stations = self.parse_station_results(data, q)
             if stations:
-                self._station_cache[key] = (time.time(), stations)
+                now = time.time()
+                self._station_cache[key] = (now, stations)
+                self._station_cache.move_to_end(key)
+                for k in [k for k, v in self._station_cache.items() if now - v[0] >= _STATION_CACHE_TTL]:
+                    self._station_cache.pop(k, None)
+                while len(self._station_cache) > MAX_STATION_CACHE_ENTRIES:
+                    self._station_cache.popitem(last=False)
             return stations, (None if stations else f"No railway stations found for '{q}'. Check the spelling.")
         except RuntimeError as exc:
             # Honest fallback: only the one station already known for this city, clearly labelled
